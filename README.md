@@ -26,7 +26,7 @@ Create your `compose.yml` and run `docker compose up -d`.
 ```yaml
 services:
   spotify-tokener:
-    image: ghcr.io/topi314/spotify-tokener:master
+    image: ghcr.io/urfavteddybear/spotify-tokener:master
     container_name: spotify-tokener
     restart: unless-stopped
     environment:
