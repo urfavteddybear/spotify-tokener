@@ -52,18 +52,8 @@ func (s *server) getAccessTokenPayload(rCtx context.Context, cookies []*network.
 		}
 	}()
 
-	requestIDChan := make(chan network.RequestID, 1)
-	defer close(requestIDChan)
-
-	chromedp.ListenTarget(ctx, func(ev any) {
-		switch ev := ev.(type) {
-		case *network.EventResponseReceived:
-			if !strings.HasPrefix(ev.Response.URL, spotifyTokenURL) {
-				return
-			}
-			requestIDChan <- ev.RequestID
-		}
-	})
+	token := newTokenResponse()
+	chromedp.ListenTarget(ctx, token.handle)
 
 	if err := chromedp.Run(ctx,
 		chromedp.ActionFunc(func(ctx context.Context) error {
@@ -82,21 +72,65 @@ func (s *server) getAccessTokenPayload(rCtx context.Context, cookies []*network.
 		return nil, err
 	}
 
-	var requestID network.RequestID
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case requestID = <-requestIDChan:
+	case err := <-token.done:
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	var body []byte
 	if err := chromedp.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
 		var err error
-		body, err = network.GetResponseBody(requestID).Do(ctx)
+		body, err = network.GetResponseBody(token.id).Do(ctx)
 		return err
 	})); err != nil {
 		return nil, err
 	}
 
 	return body, nil
+}
+
+// tokenResponse follows the token response through the page's network events. Its body can only be
+// read once it has fully loaded: reading it as soon as the headers arrive fails now and then with
+// "No data found for resource with given identifier".
+type tokenResponse struct {
+	id   network.RequestID
+	done chan error
+}
+
+func newTokenResponse() *tokenResponse {
+	return &tokenResponse{done: make(chan error, 1)}
+}
+
+// handle gets every event of the page, in order and from one goroutine, so it needs no locking.
+// It must never block: that would stall chromedp's event loop.
+func (t *tokenResponse) handle(ev any) {
+	switch ev := ev.(type) {
+	case *network.EventResponseReceived:
+		// Only the response that carries the token: not a preflight, a redirect or an error.
+		if t.id != "" || ev.Type == network.ResourceTypePreflight || ev.Response.Status != http.StatusOK ||
+			!strings.HasPrefix(ev.Response.URL, spotifyTokenURL) {
+			return
+		}
+		t.id = ev.RequestID
+	case *network.EventLoadingFinished:
+		if t.id != "" && ev.RequestID == t.id {
+			t.finish(nil)
+		}
+	case *network.EventLoadingFailed:
+		if t.id != "" && ev.RequestID == t.id {
+			t.finish(fmt.Errorf("loading the token response failed: %s", ev.ErrorText))
+		}
+	}
+}
+
+// finish reports the outcome once; anything after that is dropped.
+func (t *tokenResponse) finish(err error) {
+	select {
+	case t.done <- err:
+	default:
+	}
 }
