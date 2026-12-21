@@ -2,6 +2,7 @@ name: Server
 
 on:
   push:
+  workflow_dispatch:
 
 permissions:
   contents: read
